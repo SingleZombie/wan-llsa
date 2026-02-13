@@ -7,6 +7,10 @@ import torch.nn as nn
 from diffusers.configuration_utils import ConfigMixin, register_to_config
 from diffusers.models.modeling_utils import ModelMixin
 
+import types
+from llsa.kernel.torch_op.flash_sparse_attention_res_1 import llsa_l1
+
+
 from .attention import flash_attention
 
 __all__ = ['WanModel']
@@ -59,7 +63,7 @@ def rope_apply(x, grid_sizes, freqs):
             freqs[1][:h].view(1, h, 1, -1).expand(f, h, w, -1),
             freqs[2][:w].view(1, 1, w, -1).expand(f, h, w, -1)
         ],
-                            dim=-1).reshape(seq_len, 1, -1)
+            dim=-1).reshape(seq_len, 1, -1)
 
         # apply rotary embedding
         x_i = torch.view_as_real(x_i * freqs_i).flatten(2)
@@ -159,6 +163,40 @@ class WanSelfAttention(nn.Module):
         return x
 
 
+def sparse_forward(self, x, seq_lens, grid_sizes, freqs):
+    b, s, n, d = *x.shape[:2], self.num_heads, self.head_dim
+
+    # query, key, value function
+    def qkv_fn(x):
+        q = self.norm_q(self.q(x)).view(b, s, n, d)
+        k = self.norm_k(self.k(x)).view(b, s, n, d)
+        v = self.v(x).view(b, s, n, d)
+        return q, k, v
+
+    q, k, v = qkv_fn(x)
+
+    q = rope_apply(q, grid_sizes, freqs)
+    k = rope_apply(k, grid_sizes, freqs)
+
+    q = q.transpose(1, 2)
+    k = k.transpose(1, 2)
+    v = v.transpose(1, 2)
+
+    # print(q.shape, k.shape, v.shape)
+
+    x = llsa_l1(
+        q,
+        k,
+        v, 8)
+
+    x = x.transpose(1, 2)
+
+    # output
+    x = x.flatten(2)
+    x = self.o(x)
+    return x
+
+
 class WanT2VCrossAttention(WanSelfAttention):
 
     def forward(self, x, context, context_lens):
@@ -197,7 +235,8 @@ class WanI2VCrossAttention(WanSelfAttention):
         self.k_img = nn.Linear(dim, dim)
         self.v_img = nn.Linear(dim, dim)
         # self.alpha = nn.Parameter(torch.zeros((1, )))
-        self.norm_k_img = WanRMSNorm(dim, eps=eps) if qk_norm else nn.Identity()
+        self.norm_k_img = WanRMSNorm(
+            dim, eps=eps) if qk_norm else nn.Identity()
 
     def forward(self, x, context, context_lens):
         r"""
@@ -461,7 +500,8 @@ class WanModel(ModelMixin, ConfigMixin):
 
         self.time_embedding = nn.Sequential(
             nn.Linear(freq_dim, dim), nn.SiLU(), nn.Linear(dim, dim))
-        self.time_projection = nn.Sequential(nn.SiLU(), nn.Linear(dim, dim * 6))
+        self.time_projection = nn.Sequential(
+            nn.SiLU(), nn.Linear(dim, dim * 6))
 
         # blocks
         cross_attn_type = 't2v_cross_attn' if model_type == 't2v' else 'i2v_cross_attn'
@@ -482,13 +522,18 @@ class WanModel(ModelMixin, ConfigMixin):
             rope_params(1024, 2 * (d // 6)),
             rope_params(1024, 2 * (d // 6))
         ],
-                               dim=1)
+            dim=1)
 
         if model_type == 'i2v' or model_type == 'flf2v':
-            self.img_emb = MLPProj(1280, dim, flf_pos_emb=model_type == 'flf2v')
+            self.img_emb = MLPProj(
+                1280, dim, flf_pos_emb=model_type == 'flf2v')
 
         # initialize weights
         self.init_weights()
+
+    def to_sparse(self):
+        for b in self.blocks:
+            b.self_attn.forward = types.MethodType(sparse_forward, b.self_attn)
 
     def forward(
         self,

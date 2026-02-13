@@ -1,4 +1,12 @@
 # Copyright 2024-2025 The Alibaba Wan Team Authors. All rights reserved.
+from wan.utils.utils import cache_image, cache_video, str2bool
+from wan.utils.prompt_extend import DashScopePromptExpander, QwenPromptExpander
+from wan.configs import MAX_AREA_CONFIGS, SIZE_CONFIGS, SUPPORTED_SIZES, WAN_CONFIGS
+import wan
+from PIL import Image
+import torch.distributed as dist
+import torch
+import random
 import argparse
 import logging
 import os
@@ -7,17 +15,6 @@ import warnings
 from datetime import datetime
 
 warnings.filterwarnings('ignore')
-
-import random
-
-import torch
-import torch.distributed as dist
-from PIL import Image
-
-import wan
-from wan.configs import MAX_AREA_CONFIGS, SIZE_CONFIGS, SUPPORTED_SIZES, WAN_CONFIGS
-from wan.utils.prompt_extend import DashScopePromptExpander, QwenPromptExpander
-from wan.utils.utils import cache_image, cache_video, str2bool
 
 
 EXAMPLE_PROMPT = {
@@ -243,6 +240,11 @@ def _parse_args():
         type=float,
         default=5.0,
         help="Classifier free guidance scale.")
+    parser.add_argument(
+        "--sparse",
+        action="store_true",
+        default=False,
+        help="Sparse self attention.")
 
     args = parser.parse_args()
 
@@ -290,7 +292,8 @@ def generate(args):
         ), f"context parallel are not supported in non-distributed environments."
 
     if args.ulysses_size > 1 or args.ring_size > 1:
-        assert args.ulysses_size * args.ring_size == world_size, f"The number of ulysses_size and ring_size should be equal to the world size."
+        assert args.ulysses_size * \
+            args.ring_size == world_size, f"The number of ulysses_size and ring_size should be equal to the world size."
         from xfuser.core.distributed import (
             init_distributed_environment,
             initialize_model_parallel,
@@ -367,6 +370,9 @@ def generate(args):
             use_usp=(args.ulysses_size > 1 or args.ring_size > 1),
             t5_cpu=args.t5_cpu,
         )
+
+        if args.sparse:
+            wan_t2v.model.to_sparse()
 
         logging.info(
             f"Generating {'image' if 't2i' in args.task else 'video'} ...")
@@ -560,7 +566,7 @@ def generate(args):
             formatted_prompt = args.prompt.replace(" ", "_").replace("/",
                                                                      "_")[:50]
             suffix = '.png' if "t2i" in args.task else '.mp4'
-            args.save_file = f"{args.task}_{args.size.replace('*','x') if sys.platform=='win32' else args.size}_{args.ulysses_size}_{args.ring_size}_{formatted_prompt}_{formatted_time}" + suffix
+            args.save_file = f"{args.task}_{args.size.replace('*', 'x') if sys.platform == 'win32' else args.size}_{args.ulysses_size}_{args.ring_size}_{formatted_prompt}_{formatted_time}" + suffix
 
         if "t2i" in args.task:
             logging.info(f"Saving generated image to {args.save_file}")
